@@ -6,6 +6,7 @@ import net.runelite.client.config.Config;
 import net.runelite.client.config.ConfigGroup;
 import net.runelite.client.config.ConfigItem;
 import net.runelite.client.config.ConfigSection;
+import net.runelite.client.config.Notification;
 import net.runelite.client.config.Range;
 
 @ConfigGroup(MlmQolPlugin.CONFIG_GROUP)
@@ -13,6 +14,7 @@ public interface MlmQolConfig extends Config
 {
 	String BLOCK_MINING = "blockMining";
 	String BLOCK_AT_COUNT = "blockAtCount";
+	String BLOCK_ON_FULL_LOAD = "blockOnFullLoad";
 	String WARN_IN_CHAT = "warnInChat";
 	String BLOCK_DEPOSIT_WHEN_BLOCKED = "blockDepositWhenBlocked";
 	String HIGHLIGHT_BROKEN_STRUTS = "highlightBrokenStruts";
@@ -21,8 +23,9 @@ public interface MlmQolConfig extends Config
 	String BABY_MOLE_NAME_COLOR = "babyMoleNameColor";
 	String STOPPED_HOPPER_COLOR = "stoppedHopperColor";
 	String ORE_IN_TRANSIT_COLOR = "oreInTransitColor";
-	String PLAY_WAKE_UP_SOUND = "playWakeUpSound";
-	String WAKE_UP_SOUND_VOLUME = "wakeUpSoundVolume";
+	// Kept from the old sound toggle, NotificationSerializer reads its stored true or false as on or off.
+	String MINING_STOPPED_NOTIFICATION = "playWakeUpSound";
+	String SACK_FULL_NOTIFICATION = "sackFullNotification";
 
 	@ConfigSection(
 		name = "Sack",
@@ -39,11 +42,11 @@ public interface MlmQolConfig extends Config
 	String HOPPER_SECTION = "hopper";
 
 	@ConfigSection(
-		name = "Sound notifications",
-		description = "Sounds that play when something in the mine is worth knowing about",
+		name = "Notifications",
+		description = "Notifications for things in the mine worth knowing about",
 		position = 2
 	)
-	String SOUND_NOTIFICATIONS_SECTION = "soundNotifications";
+	String NOTIFICATIONS_SECTION = "soundNotifications";
 
 	@ConfigSection(
 		name = "Baby mole",
@@ -54,8 +57,9 @@ public interface MlmQolConfig extends Config
 
 	@ConfigItem(
 		keyName = BLOCK_MINING,
-		name = "Block mining when full",
-		description = "Removes the Mine option from ore veins once the sack reaches the block count",
+		name = "Deprioritise Mine when full",
+		description = "Makes Walk here the left-click option on ore veins once the sack reaches the block count. "
+			+ "Mine stays in the right-click menu.",
 		position = 1,
 		section = SACK_SECTION
 	)
@@ -67,22 +71,34 @@ public interface MlmQolConfig extends Config
 	@ConfigItem(
 		keyName = BLOCK_AT_COUNT,
 		name = "Block at",
-		description = "Pay-dirt count to stop mining at. Defaults to your sack capacity, and follows the "
-			+ "capacity upgrade automatically unless you set your own value. Never exceeds the real capacity.",
+		description = "Pay-dirt count to stop mining at, capped at what your sack holds (108, or 189 with the upgrade)",
 		position = 2,
 		section = SACK_SECTION
 	)
 	@Range(min = 1, max = SackTracker.SACK_LARGE_SIZE)
 	default int blockAtCount()
 	{
-		return SackTracker.SACK_SIZE;
+		return SackTracker.SACK_LARGE_SIZE;
+	}
+
+	@ConfigItem(
+		keyName = BLOCK_ON_FULL_LOAD,
+		name = "Count free inventory slots",
+		description = "Counts your free inventory slots as pay-dirt too, so mining stops once the sack and ore in "
+			+ "transit leave less room than a full inventory",
+		position = 3,
+		section = SACK_SECTION
+	)
+	default boolean blockOnFullLoad()
+	{
+		return false;
 	}
 
 	@ConfigItem(
 		keyName = WARN_IN_CHAT,
 		name = "Warn in chat",
 		description = "Sends a chat message when the block count is reached and when the sack has room again",
-		position = 3,
+		position = 4,
 		section = SACK_SECTION
 	)
 	default boolean warnInChat()
@@ -92,8 +108,8 @@ public interface MlmQolConfig extends Config
 
 	@ConfigItem(
 		keyName = BLOCK_DEPOSIT_WHEN_BLOCKED,
-		name = "Block deposit when blocked",
-		description = "Removes the Deposit option from the hopper while it is flagged and the sack has no room "
+		name = "Deprioritise Deposit when blocked",
+		description = "Makes Walk here the left-click option on the hopper while it is flagged and the sack has no room "
 			+ "left, so pay-dirt can't be fed into a belt that won't carry it",
 		position = 1,
 		section = HOPPER_SECTION
@@ -142,28 +158,28 @@ public interface MlmQolConfig extends Config
 	}
 
 	@ConfigItem(
-		keyName = PLAY_WAKE_UP_SOUND,
-		name = "Play wake up sound",
-		description = "Plays a sound whenever you stop mining in the Motherlode Mine",
+		keyName = MINING_STOPPED_NOTIFICATION,
+		name = "Stopped mining",
+		description = "Notifies you whenever you stop mining in the Motherlode Mine",
 		position = 1,
-		section = SOUND_NOTIFICATIONS_SECTION
+		section = NOTIFICATIONS_SECTION
 	)
-	default boolean playWakeUpSound()
+	default Notification miningStoppedNotification()
 	{
-		return true;
+		return Notification.ON;
 	}
 
 	@ConfigItem(
-		keyName = WAKE_UP_SOUND_VOLUME,
-		name = "Wake up volume",
-		description = "How loud the wake up sound plays, from 1 to 100. At 0 nothing plays.",
+		keyName = SACK_FULL_NOTIFICATION,
+		name = "Sack full while mining",
+		description = "Notifies you when you start mining with the sack at the block count, and again for each "
+			+ "pay-dirt you mine past it",
 		position = 2,
-		section = SOUND_NOTIFICATIONS_SECTION
+		section = NOTIFICATIONS_SECTION
 	)
-	@Range(max = 100)
-	default int wakeUpSoundVolume()
+	default Notification sackFullNotification()
 	{
-		return 100;
+		return Notification.ON;
 	}
 
 	@ConfigItem(

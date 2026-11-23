@@ -10,7 +10,6 @@ import net.runelite.api.GameObject;
 import net.runelite.api.GameState;
 import net.runelite.api.IndexedObjectSet;
 import net.runelite.api.ItemContainer;
-import net.runelite.api.Menu;
 import net.runelite.api.MenuAction;
 import net.runelite.api.MenuEntry;
 import net.runelite.api.NPC;
@@ -37,20 +36,23 @@ import net.runelite.api.gameval.ItemID;
 import net.runelite.api.gameval.NpcID;
 import net.runelite.api.gameval.ObjectID;
 import net.runelite.api.gameval.VarbitID;
+import net.runelite.client.Notifier;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.chat.ChatMessageManager;
 import net.runelite.client.chat.QueuedMessage;
-import net.runelite.client.config.ConfigManager;
+import net.runelite.client.config.Notification;
 import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.ui.overlay.OverlayManager;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -59,11 +61,6 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/**
- * End-to-end coverage of the plugin: real {@link MlmQolPlugin} and {@link SackTracker} wired to a
- * mocked client, driven by the same game events RuneLite would post. Everything here goes in through
- * an event handler and comes out as a menu removal, a chat message, a config write, or scene state.
- */
 public class MlmQolPluginTest
 {
 	private static final int MLM_REGION = 14679;
@@ -76,47 +73,44 @@ public class MlmQolPluginTest
 
 	private Client client;
 	private ClientThread clientThread;
-	private ConfigManager configManager;
 	private ChatMessageManager chatMessageManager;
 	private OverlayManager overlayManager;
 	private HopperOverlay hopperOverlay;
 	private BabyMoleOverlay babyMoleOverlay;
 	private MlmQolConfig config;
-	private WakeUpSound wakeUpSound;
+	private Notifier notifier;
 	private Player localPlayer;
-	private Menu menu;
 	private ItemContainer inventory;
 	private WorldView worldView;
 	private Scene scene;
 
 	private MlmQolPlugin plugin;
+	private int otherItems;
+	private int deprioritized;
 
 	@Before
 	public void setUp() throws Exception
 	{
 		client = mock(Client.class);
 		clientThread = mock(ClientThread.class);
-		configManager = mock(ConfigManager.class);
 		chatMessageManager = mock(ChatMessageManager.class);
 		overlayManager = mock(OverlayManager.class);
 		hopperOverlay = mock(HopperOverlay.class);
 		babyMoleOverlay = mock(BabyMoleOverlay.class);
 		config = mock(MlmQolConfig.class);
-		wakeUpSound = mock(WakeUpSound.class);
+		notifier = mock(Notifier.class);
 		localPlayer = mock(Player.class);
-		menu = mock(Menu.class);
 		inventory = mock(ItemContainer.class);
 		worldView = mock(WorldView.class);
 		scene = mock(Scene.class);
 
 		when(config.blockMining()).thenReturn(true);
-		when(config.blockAtCount()).thenReturn(SACK_SIZE);
+		when(config.blockAtCount()).thenReturn(SACK_LARGE_SIZE);
 		when(config.warnInChat()).thenReturn(true);
 		when(config.blockDepositWhenBlocked()).thenReturn(true);
-		when(config.playWakeUpSound()).thenReturn(true);
-		when(config.wakeUpSoundVolume()).thenReturn(100);
+		when(config.miningStoppedNotification()).thenReturn(Notification.ON);
+		when(config.sackFullNotification()).thenReturn(Notification.ON);
 
-		when(client.getMenu()).thenReturn(menu);
 		when(client.getItemContainer(InventoryID.INV)).thenReturn(inventory);
 		when(client.getTopLevelWorldView()).thenReturn(worldView);
 		when(client.getLocalPlayer()).thenReturn(localPlayer);
@@ -130,7 +124,6 @@ public class MlmQolPluginTest
 		carrying(0);
 		inRegion(MLM_REGION);
 
-		// Run anything deferred to the client thread inline.
 		doAnswer(invocation ->
 		{
 			((Runnable) invocation.getArgument(0)).run();
@@ -141,18 +134,15 @@ public class MlmQolPluginTest
 		{
 			binder.bind(Client.class).toInstance(client);
 			binder.bind(ClientThread.class).toInstance(clientThread);
-			binder.bind(ConfigManager.class).toInstance(configManager);
 			binder.bind(ChatMessageManager.class).toInstance(chatMessageManager);
 			binder.bind(OverlayManager.class).toInstance(overlayManager);
 			binder.bind(HopperOverlay.class).toInstance(hopperOverlay);
 			binder.bind(BabyMoleOverlay.class).toInstance(babyMoleOverlay);
 			binder.bind(MlmQolConfig.class).toInstance(config);
-			binder.bind(WakeUpSound.class).toInstance(wakeUpSound);
+			binder.bind(Notifier.class).toInstance(notifier);
 		});
 		plugin = injector.getInstance(MlmQolPlugin.class);
 	}
-
-	// ---- harness -------------------------------------------------------------------------------
 
 	private void deposited(int count)
 	{
@@ -167,6 +157,7 @@ public class MlmQolPluginTest
 	private void carrying(int payDirt)
 	{
 		when(inventory.count(ItemID.PAYDIRT)).thenReturn(payDirt);
+		when(inventory.count()).thenReturn(otherItems + payDirt);
 	}
 
 	private void inRegion(int region)
@@ -182,7 +173,6 @@ public class MlmQolPluginTest
 		plugin.onGameStateChanged(event);
 	}
 
-	/** Walks into the mine, which is what makes the plugin start tracking anything. */
 	private void enterMlm()
 	{
 		inRegion(MLM_REGION);
@@ -195,14 +185,12 @@ public class MlmQolPluginTest
 		gameState(GameState.LOADING);
 	}
 
-	/** Already logged in and standing in the mine, as when the plugin is enabled mid-session. */
 	private void standingInTheMine()
 	{
 		when(client.getGameState()).thenReturn(GameState.LOGGED_IN);
 		inRegion(MLM_REGION);
 	}
 
-	/** Builds a one-tile scene holding the given objects, for the enable-mid-session scan. */
 	private void sceneContaining(GameObject... objects)
 	{
 		Tile tile = mock(Tile.class);
@@ -237,7 +225,6 @@ public class MlmQolPluginTest
 		}
 	}
 
-	/** Puts the local player into an animation, the way the client reports one. */
 	private void animating(int animation)
 	{
 		when(localPlayer.getAnimation()).thenReturn(animation);
@@ -246,7 +233,6 @@ public class MlmQolPluginTest
 		plugin.onAnimationChanged(event);
 	}
 
-	/** Mines for a few ticks, then stops and waits out the idle grace period. */
 	private void mineThenStop()
 	{
 		animating(MINING_ANIMATION);
@@ -255,10 +241,6 @@ public class MlmQolPluginTest
 		tick(IDLE_DELAY_TICKS);
 	}
 
-	/**
-	 * Mines the way the client actually reports it: the animation is restarted each swing and clears in
-	 * between, so the player shows no animation for part of every cycle.
-	 */
 	private void mineForSwings(int swings, int gapTicks)
 	{
 		for (int i = 0; i < swings; i++)
@@ -326,13 +308,22 @@ public class MlmQolPluginTest
 		when(entry.getOption()).thenReturn(option);
 		when(entry.getIdentifier()).thenReturn(objectId);
 		when(entry.getType()).thenReturn(type);
+		when(entry.setDeprioritized(true)).thenAnswer(i ->
+		{
+			deprioritized++;
+			return entry;
+		});
 		return entry;
 	}
 
-	/** Clicks something, the way a left click or a right-click menu option arrives. */
 	private void click(String option, MenuAction type)
 	{
 		plugin.onMenuOptionClicked(new MenuOptionClicked(menuEntry(option, 0, type)));
+	}
+
+	private void depositClicked()
+	{
+		plugin.onMenuOptionClicked(new MenuOptionClicked(menuEntry("Deposit", ObjectID.MOTHERLODE_HOPPER, MenuAction.GAME_OBJECT_FIRST_OPTION)));
 	}
 
 	private MenuEntry addMenuEntry(String option, int objectId)
@@ -342,23 +333,20 @@ public class MlmQolPluginTest
 		return entry;
 	}
 
-	/** Deposits pay-dirt so it is out of the inventory but not yet counted by the sack varbit. */
 	private void strandPayDirt(int payDirt)
 	{
 		carrying(payDirt);
 		inventoryChanged();
+		depositClicked();
 		carrying(0);
 		inventoryChanged();
 	}
 
-	/** Fills the sack to its block count, the state that blocks mining. */
 	private void fillSack()
 	{
 		deposited(SACK_SIZE);
 		sackVarbitChanged();
 	}
-
-	// ---- menu blocking -------------------------------------------------------------------------
 
 	@Test
 	public void mineIsRemovedFromAVeinOnceTheSackIsFull()
@@ -368,7 +356,7 @@ public class MlmQolPluginTest
 
 		MenuEntry entry = addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
 
-		verify(menu).removeMenuEntry(entry);
+		verify(entry).setDeprioritized(true);
 	}
 
 	@Test
@@ -380,7 +368,7 @@ public class MlmQolPluginTest
 
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
 
 	@Test
@@ -394,7 +382,7 @@ public class MlmQolPluginTest
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_MIDDLE);
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_RIGHT);
 
-		verify(menu, times(4)).removeMenuEntry(any());
+		assertEquals(4, deprioritized);
 	}
 
 	@Test
@@ -406,7 +394,7 @@ public class MlmQolPluginTest
 		addMenuEntry("Prospect", ObjectID.MOTHERLODE_ORE_SINGLE);
 		addMenuEntry("Walk here", ObjectID.MOTHERLODE_ORE_SINGLE);
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
 
 	@Test
@@ -415,10 +403,9 @@ public class MlmQolPluginTest
 		enterMlm();
 		fillSack();
 
-		// An ordinary rock elsewhere in the scene.
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ROCKFALL_1);
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
 
 	@Test
@@ -427,11 +414,10 @@ public class MlmQolPluginTest
 		enterMlm();
 		fillSack();
 
-		// Same option and identifier, but a widget action rather than an object one.
 		MenuEntry entry = menuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE, MenuAction.WIDGET_TARGET_ON_GAME_OBJECT);
 		plugin.onMenuEntryAdded(new MenuEntryAdded(entry));
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
 
 	@Test
@@ -443,7 +429,7 @@ public class MlmQolPluginTest
 
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
 
 	@Test
@@ -455,7 +441,7 @@ public class MlmQolPluginTest
 
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
 
 	@Test
@@ -468,26 +454,25 @@ public class MlmQolPluginTest
 		sackVarbitChanged();
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
 
 	@Test
 	public void depositingBlocksImmediatelyRatherThanWhenTheBeltCatchesUp()
 	{
-		// The conveyor takes several seconds, during which the sack varbit still reads low. Without
-		// in-transit tracking there would be a window here where mining was allowed again.
 		enterMlm();
 		deposited(81);
 		sackVarbitChanged();
 		carrying(27);
 		inventoryChanged();
 
+		depositClicked();
 		carrying(0);
 		inventoryChanged();
 
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
 
-		verify(menu, atLeastOnce()).removeMenuEntry(any());
+		assertTrue(deprioritized > 0);
 	}
 
 	@Test
@@ -501,7 +486,7 @@ public class MlmQolPluginTest
 
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
 
-		verify(menu).removeMenuEntry(any());
+		assertEquals(1, deprioritized);
 	}
 
 	@Test
@@ -514,10 +499,69 @@ public class MlmQolPluginTest
 
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
 
-		verify(menu).removeMenuEntry(any());
+		assertEquals(1, deprioritized);
 	}
 
-	// ---- the two hopper conditions, each standing on its own ------------------------------------
+	@Test
+	public void aFullLoadThatWontFitBlocksMining()
+	{
+		when(config.blockOnFullLoad()).thenReturn(true);
+		otherItems = 1;
+		carrying(0);
+		enterMlm();
+		deposited(55);
+		sackVarbitChanged();
+		strandPayDirt(27);
+
+		MenuEntry entry = addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
+
+		verify(entry).setDeprioritized(true);
+	}
+
+	@Test
+	public void aFullLoadThatFitsKeepsMining()
+	{
+		when(config.blockOnFullLoad()).thenReturn(true);
+		otherItems = 1;
+		carrying(0);
+		enterMlm();
+		deposited(54);
+		sackVarbitChanged();
+		strandPayDirt(27);
+
+		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
+
+		assertEquals(0, deprioritized);
+	}
+
+	@Test
+	public void fullLoadBlockingIsOffByDefault()
+	{
+		otherItems = 1;
+		carrying(0);
+		enterMlm();
+		deposited(90);
+		sackVarbitChanged();
+
+		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
+
+		assertEquals(0, deprioritized);
+	}
+
+	@Test
+	public void aFullLoadThatWontFitIsAnnounced()
+	{
+		when(config.blockOnFullLoad()).thenReturn(true);
+		otherItems = 1;
+		carrying(0);
+		enterMlm();
+		deposited(90);
+		sackVarbitChanged();
+
+		ArgumentCaptor<QueuedMessage> message = ArgumentCaptor.forClass(QueuedMessage.class);
+		verify(chatMessageManager).queue(message.capture());
+		assertTrue(message.getValue().getRuneLiteFormattedMessage().contains("room for 18 more, less than a full load (27)"));
+	}
 
 	@Test
 	public void aStoppedBeltAloneFlagsTheHopper()
@@ -532,7 +576,6 @@ public class MlmQolPluginTest
 	@Test
 	public void payDirtOnARunningBeltAloneFlagsTheHopper()
 	{
-		// Nothing is wrong, but your pay-dirt is out there and worth reporting.
 		enterMlm();
 		strandPayDirt(27);
 
@@ -551,7 +594,49 @@ public class MlmQolPluginTest
 		breakBothStruts();
 
 		assertTrue("still in transit, now going nowhere", plugin.hasPayDirtInTransit());
-		assertTrue(plugin.hasStuckPayDirt());
+		assertTrue(plugin.isMachineryStopped());
+	}
+
+	@Test
+	public void droppedPayDirtIsNotInTransit()
+	{
+		enterMlm();
+		carrying(27);
+		inventoryChanged();
+
+		carrying(25);
+		inventoryChanged();
+
+		assertFalse(plugin.hasPayDirtInTransit());
+	}
+
+	@Test
+	public void walkingOffAfterClickingDepositCancelsIt()
+	{
+		enterMlm();
+		carrying(27);
+		inventoryChanged();
+		depositClicked();
+		click("Walk here", MenuAction.WALK);
+
+		carrying(25);
+		inventoryChanged();
+
+		assertFalse(plugin.hasPayDirtInTransit());
+	}
+
+	@Test
+	public void usingPayDirtOnTheHopperIsADeposit()
+	{
+		enterMlm();
+		carrying(27);
+		inventoryChanged();
+		plugin.onMenuOptionClicked(new MenuOptionClicked(menuEntry("Use", ObjectID.MOTHERLODE_HOPPER, MenuAction.WIDGET_TARGET_ON_GAME_OBJECT)));
+
+		carrying(0);
+		inventoryChanged();
+
+		assertTrue(plugin.hasPayDirtInTransit());
 	}
 
 	@Test
@@ -577,20 +662,6 @@ public class MlmQolPluginTest
 	}
 
 	@Test
-	public void stuckIsTheStricterOfTheTwo()
-	{
-		// hasStuckPayDirt drives the Deposit block and needs both; hasPayDirtInTransit drives the
-		// overlay line and needs only the pay-dirt.
-		enterMlm();
-		strandPayDirt(27);
-
-		assertTrue(plugin.hasPayDirtInTransit());
-		assertFalse(plugin.hasStuckPayDirt());
-	}
-
-	// ---- hiding the Deposit option -------------------------------------------------------------
-
-	@Test
 	public void depositIsRemovedWhenTheBeltIsStoppedAndTheSackIsFull()
 	{
 		enterMlm();
@@ -599,14 +670,12 @@ public class MlmQolPluginTest
 
 		MenuEntry entry = addMenuEntry("Deposit", ObjectID.MOTHERLODE_HOPPER);
 
-		verify(menu).removeMenuEntry(entry);
+		verify(entry).setDeprioritized(true);
 	}
 
 	@Test
 	public void depositIsRemovedWhenAStrutBreaksBeforeYourLoadArrives()
 	{
-		// The reported sequence: deposit, then the belt stops while your load is still on it. The sack
-		// is nowhere near full, but that stranded load is in the way of the next one.
 		enterMlm();
 		deposited(20);
 		sackVarbitChanged();
@@ -616,13 +685,12 @@ public class MlmQolPluginTest
 
 		MenuEntry entry = addMenuEntry("Deposit", ObjectID.MOTHERLODE_HOPPER);
 
-		verify(menu).removeMenuEntry(entry);
+		verify(entry).setDeprioritized(true);
 	}
 
 	@Test
 	public void depositIsRemovedWhenYouDepositIntoAnAlreadyStoppedBelt()
 	{
-		// Same end state, reached the other way round.
 		enterMlm();
 		deposited(20);
 		sackVarbitChanged();
@@ -632,13 +700,12 @@ public class MlmQolPluginTest
 
 		MenuEntry entry = addMenuEntry("Deposit", ObjectID.MOTHERLODE_HOPPER);
 
-		verify(menu).removeMenuEntry(entry);
+		verify(entry).setDeprioritized(true);
 	}
 
 	@Test
 	public void depositIsKeptOnAStoppedBeltWithNothingOnItAndRoomToSpare()
 	{
-		// Nothing is in the way and the sack can take it, so the load may as well go in and wait.
 		enterMlm();
 		breakBothStruts();
 		deposited(50);
@@ -646,7 +713,7 @@ public class MlmQolPluginTest
 
 		addMenuEntry("Deposit", ObjectID.MOTHERLODE_HOPPER);
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
 
 	@Test
@@ -658,14 +725,12 @@ public class MlmQolPluginTest
 
 		addMenuEntry("Deposit", ObjectID.MOTHERLODE_HOPPER);
 
-		verify(menu).removeMenuEntry(any());
+		assertEquals(1, deprioritized);
 	}
 
 	@Test
 	public void carriedPayDirtDoesNotCountTowardsHidingDeposit()
 	{
-		// 81 committed plus 27 carried reaches the block count, but the carried load is precisely what
-		// wants depositing, and the sack has room for it.
 		enterMlm();
 		breakBothStruts();
 		deposited(81);
@@ -675,14 +740,12 @@ public class MlmQolPluginTest
 
 		addMenuEntry("Deposit", ObjectID.MOTHERLODE_HOPPER);
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
 
 	@Test
 	public void strandedPayDirtCountsTowardsHidingDeposit()
 	{
-		// Once that same load is on the stopped belt it is committed to the sack, and there is no
-		// longer room for another one.
 		enterMlm();
 		breakBothStruts();
 		deposited(81);
@@ -691,7 +754,7 @@ public class MlmQolPluginTest
 
 		addMenuEntry("Deposit", ObjectID.MOTHERLODE_HOPPER);
 
-		verify(menu).removeMenuEntry(any());
+		assertEquals(1, deprioritized);
 	}
 
 	@Test
@@ -702,7 +765,7 @@ public class MlmQolPluginTest
 
 		addMenuEntry("Deposit", ObjectID.MOTHERLODE_HOPPER);
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
 
 	@Test
@@ -713,27 +776,25 @@ public class MlmQolPluginTest
 		deposited(50);
 		sackVarbitChanged();
 
-		// Stopped, room to spare, and nothing of yours stranded.
 		addMenuEntry("Deposit", ObjectID.MOTHERLODE_HOPPER);
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 
 		strandPayDirt(27);
 
 		addMenuEntry("Deposit", ObjectID.MOTHERLODE_HOPPER);
-		verify(menu).removeMenuEntry(any());
+		assertEquals(1, deprioritized);
 	}
 
 	@Test
 	public void payDirtOnARunningBeltDoesNotHideDeposit()
 	{
-		// The overlay reports it, but there is nothing stopping another load going in behind it.
 		enterMlm();
 		strandPayDirt(27);
 		assertTrue(plugin.hasPayDirtInTransit());
 
 		addMenuEntry("Deposit", ObjectID.MOTHERLODE_HOPPER);
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
 
 	@Test
@@ -746,7 +807,7 @@ public class MlmQolPluginTest
 
 		addMenuEntry("Deposit", ObjectID.MOTHERLODE_HOPPER);
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 		assertTrue("the hopper is still flagged, just not blocked", plugin.shouldFlagHopper());
 	}
 
@@ -760,7 +821,7 @@ public class MlmQolPluginTest
 		addMenuEntry("Examine", ObjectID.MOTHERLODE_HOPPER);
 		addMenuEntry("Walk here", ObjectID.MOTHERLODE_HOPPER);
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
 
 	@Test
@@ -770,109 +831,49 @@ public class MlmQolPluginTest
 		breakBothStruts();
 		fillSack();
 
-		// Some other object that happens to offer a Deposit option.
 		addMenuEntry("Deposit", ObjectID.MOTHERLODE_SACK);
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
 
 	@Test
 	public void aStoppedBeltDoesNotBlockMiningByItself()
 	{
-		// The two rules are independent: the belt being down says nothing about room in the sack.
 		enterMlm();
 		breakBothStruts();
 
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
 
 	@Test
 	public void aFullSackDoesNotHideDepositByItself()
 	{
-		// Depositing is exactly what you should do with a full sack and a running belt.
 		enterMlm();
 		fillSack();
 
 		addMenuEntry("Deposit", ObjectID.MOTHERLODE_HOPPER);
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
 
-	// ---- capacity upgrade ----------------------------------------------------------------------
-
 	@Test
-	public void blockCountIsRaisedToTheLargeSackWhenTheUpgradeIsUnlocked()
+	public void theDefaultBlockCountFollowsTheUpgrade()
 	{
-		when(configManager.getConfiguration(MlmQolPlugin.CONFIG_GROUP, MlmQolConfig.BLOCK_AT_COUNT))
-			.thenReturn(Integer.toString(SACK_SIZE));
+		enterMlm();
+		deposited(SACK_SIZE);
+		sackVarbitChanged();
 		upgraded(true);
-
-		plugin.startUp();
-
-		verify(configManager).setConfiguration(MlmQolPlugin.CONFIG_GROUP, MlmQolConfig.BLOCK_AT_COUNT, SACK_LARGE_SIZE);
-	}
-
-	@Test
-	public void blockCountIsRaisedWhenItHasNeverBeenSet()
-	{
-		when(configManager.getConfiguration(MlmQolPlugin.CONFIG_GROUP, MlmQolConfig.BLOCK_AT_COUNT)).thenReturn(null);
-		upgraded(true);
-
-		plugin.startUp();
-
-		verify(configManager).setConfiguration(MlmQolPlugin.CONFIG_GROUP, MlmQolConfig.BLOCK_AT_COUNT, SACK_LARGE_SIZE);
-	}
-
-	@Test
-	public void aCustomBlockCountIsNeverOverwritten()
-	{
-		when(configManager.getConfiguration(MlmQolPlugin.CONFIG_GROUP, MlmQolConfig.BLOCK_AT_COUNT)).thenReturn("150");
-		upgraded(true);
-
-		plugin.startUp();
-
-		verify(configManager, never()).setConfiguration(anyString(), anyString(), any());
-	}
-
-	@Test
-	public void blockCountIsLeftAtTheSmallSackWithoutTheUpgrade()
-	{
-		when(configManager.getConfiguration(MlmQolPlugin.CONFIG_GROUP, MlmQolConfig.BLOCK_AT_COUNT))
-			.thenReturn(Integer.toString(SACK_SIZE));
-		upgraded(false);
-
-		plugin.startUp();
-
-		verify(configManager, never()).setConfiguration(anyString(), anyString(), any());
-	}
-
-	@Test
-	public void theUpgradeIsPickedUpOutsideTheMine()
-	{
-		// The varbit is only transmitted during the login varp sync, nowhere near the mine.
-		when(configManager.getConfiguration(MlmQolPlugin.CONFIG_GROUP, MlmQolConfig.BLOCK_AT_COUNT))
-			.thenReturn(Integer.toString(SACK_SIZE));
-		leaveMlm();
-		upgraded(true);
-
 		upgradeVarbitChanged();
 
-		verify(configManager).setConfiguration(MlmQolPlugin.CONFIG_GROUP, MlmQolConfig.BLOCK_AT_COUNT, SACK_LARGE_SIZE);
-	}
+		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
+		assertEquals(0, deprioritized);
 
-	@Test
-	public void theUpgradeIsPickedUpOnLoginWithoutAVarbitChange()
-	{
-		// Re-logging in the same client session doesn't change the varp, so no VarbitChanged fires.
-		when(configManager.getConfiguration(MlmQolPlugin.CONFIG_GROUP, MlmQolConfig.BLOCK_AT_COUNT))
-			.thenReturn(Integer.toString(SACK_SIZE));
-		upgraded(true);
-
-		gameState(GameState.LOGGED_IN);
-
-		verify(configManager).setConfiguration(MlmQolPlugin.CONFIG_GROUP, MlmQolConfig.BLOCK_AT_COUNT, SACK_LARGE_SIZE);
+		deposited(SACK_LARGE_SIZE);
+		sackVarbitChanged();
+		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
+		assertEquals(1, deprioritized);
 	}
 
 	@Test
@@ -886,10 +887,8 @@ public class MlmQolPluginTest
 
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
 
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
-
-	// ---- struts and the hopper -----------------------------------------------------------------
 
 	@Test
 	public void oneBrokenStrutDoesNotStopTheBelt()
@@ -918,7 +917,6 @@ public class MlmQolPluginTest
 		spawnGameObject(ObjectID.MOTHERLODE_WHEEL_STRUT_BROKEN);
 		assertTrue(plugin.isMachineryStopped());
 
-		// Repairing swaps the broken object out for a fixed one.
 		despawnGameObject(broken);
 		spawnGameObject(ObjectID.MOTHERLODE_WHEEL_STRUT_FIXED);
 
@@ -961,8 +959,6 @@ public class MlmQolPluginTest
 		assertTrue(plugin.getHoppers().contains(hopper));
 	}
 
-	// ---- the baby mole -------------------------------------------------------------------------
-
 	@Test
 	public void aBabyMoleInTheMineIsTracked()
 	{
@@ -976,7 +972,6 @@ public class MlmQolPluginTest
 	@Test
 	public void aBabyMoleOutsideTheMineIsNeverTracked()
 	{
-		// The whole point of the location gate: a pet must not be renamed anywhere else in the game.
 		leaveMlm();
 
 		spawnNpc(NpcID.MOLE_PET);
@@ -1077,47 +1072,20 @@ public class MlmQolPluginTest
 		assertFalse(plugin.isMachineryStopped());
 	}
 
-	// ---- stuck pay-dirt ------------------------------------------------------------------------
-
-	@Test
-	public void payDirtIsOnlyStuckWhenTheBeltIsAlsoStopped()
-	{
-		enterMlm();
-		carrying(27);
-		inventoryChanged();
-		carrying(0);
-		inventoryChanged();
-
-		assertFalse("the belt is running, so it is on its way, not stuck", plugin.hasStuckPayDirt());
-
-		breakBothStruts();
-		assertTrue(plugin.hasStuckPayDirt());
-	}
-
-	@Test
-	public void aStoppedBeltWithNothingOnItIsNotStuck()
-	{
-		enterMlm();
-		breakBothStruts();
-
-		assertFalse(plugin.hasStuckPayDirt());
-	}
-
 	@Test
 	public void strandedPayDirtIsNotWrittenOffWhileTheBeltIsStopped()
 	{
-		// The write-off exists so dropped pay-dirt can't block mining forever, but a stopped belt is
-		// a legitimate long gap — writing it off here would clear the warning while it is still true.
 		enterMlm();
 		breakBothStruts();
 		carrying(27);
 		inventoryChanged();
+		depositClicked();
 		carrying(0);
 		inventoryChanged();
 
 		tick(60);
 
-		assertTrue(plugin.hasStuckPayDirt());
+		assertTrue(plugin.hasPayDirtInTransit());
 	}
 
 	@Test
@@ -1128,6 +1096,7 @@ public class MlmQolPluginTest
 		spawnGameObject(ObjectID.MOTHERLODE_WHEEL_STRUT_BROKEN);
 		carrying(27);
 		inventoryChanged();
+		depositClicked();
 		carrying(0);
 		inventoryChanged();
 		tick(60);
@@ -1135,10 +1104,8 @@ public class MlmQolPluginTest
 		despawnGameObject(broken);
 		tick(60);
 
-		assertFalse(plugin.hasStuckPayDirt());
+		assertFalse(plugin.hasPayDirtInTransit());
 	}
-
-	// ---- chat warnings -------------------------------------------------------------------------
 
 	@Test
 	public void reachingTheLimitIsAnnouncedOnce()
@@ -1146,7 +1113,6 @@ public class MlmQolPluginTest
 		enterMlm();
 		fillSack();
 
-		// Further events at the same state must not repeat it.
 		sackVarbitChanged();
 		tick(5);
 
@@ -1177,7 +1143,6 @@ public class MlmQolPluginTest
 	@Test
 	public void enablingThePluginNextToAFullSackDoesNotWarn()
 	{
-		// Adopting the current state silently, rather than announcing something that was already true.
 		standingInTheMine();
 		deposited(SACK_SIZE);
 
@@ -1189,21 +1154,18 @@ public class MlmQolPluginTest
 	@Test
 	public void enablingThePluginNextToAFullSackStillBlocksMining()
 	{
-		// Silent, but not inert — the state was adopted, not ignored.
 		standingInTheMine();
 		deposited(SACK_SIZE);
 
 		plugin.startUp();
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
 
-		verify(menu).removeMenuEntry(any());
+		assertEquals(1, deprioritized);
 	}
 
 	@Test
 	public void enablingThePluginInTheMinePicksUpTheSceneStraightAway()
 	{
-		// The spawn events for the scene we are already standing in fired long ago, so without the
-		// one-off scan the hopper would go unnoticed until the next region load.
 		standingInTheMine();
 		GameObject hopper = mock(GameObject.class);
 		when(hopper.getId()).thenReturn(ObjectID.MOTHERLODE_HOPPER);
@@ -1229,8 +1191,6 @@ public class MlmQolPluginTest
 		assertTrue(plugin.isMachineryStopped());
 	}
 
-	// ---- lifecycle -----------------------------------------------------------------------------
-
 	@Test
 	public void theOverlayIsRegisteredAndCleanedUp() throws Exception
 	{
@@ -1254,9 +1214,8 @@ public class MlmQolPluginTest
 		assertFalse(plugin.isMachineryStopped());
 		assertTrue(plugin.getHoppers().isEmpty());
 
-		// No longer in the mine as far as the plugin is concerned, so nothing is blocked.
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 	}
 
 	@Test
@@ -1265,16 +1224,17 @@ public class MlmQolPluginTest
 		enterMlm();
 		carrying(27);
 		inventoryChanged();
+		depositClicked();
 		carrying(0);
 		inventoryChanged();
 		breakBothStruts();
-		assertTrue(plugin.hasStuckPayDirt());
+		assertTrue(plugin.hasPayDirtInTransit());
 
 		leaveMlm();
 		enterMlm();
 
 		assertFalse("stale in-transit pay-dirt from the last visit must not carry over",
-			plugin.hasStuckPayDirt());
+			plugin.hasPayDirtInTransit());
 	}
 
 	@Test
@@ -1284,7 +1244,7 @@ public class MlmQolPluginTest
 		deposited(60);
 		sackVarbitChanged();
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 
 		when(config.blockAtCount()).thenReturn(50);
 		ConfigChanged configChanged = new ConfigChanged();
@@ -1294,7 +1254,7 @@ public class MlmQolPluginTest
 		plugin.onConfigChanged(configChanged);
 
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
-		verify(menu).removeMenuEntry(any());
+		assertEquals(1, deprioritized);
 	}
 
 	@Test
@@ -1305,86 +1265,178 @@ public class MlmQolPluginTest
 		sackVarbitChanged();
 		carrying(27);
 
-		// 81 in the sack plus 27 carried would fill it, but a bank change is not the player's
-		// inventory and must not be read as one.
 		plugin.onItemContainerChanged(new ItemContainerChanged(InventoryID.BANK, inventory));
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
-		verify(menu, never()).removeMenuEntry(any());
+		assertEquals(0, deprioritized);
 
-		// The real inventory does count.
 		inventoryChanged();
 		addMenuEntry("Mine", ObjectID.MOTHERLODE_ORE_SINGLE);
-		verify(menu).removeMenuEntry(any());
+		assertEquals(1, deprioritized);
 	}
 
-	// ---- wake up sound -------------------------------------------------------------------------
-
 	@Test
-	public void theSoundPlaysWhenMiningStops()
+	public void notifiesWhenMiningStops()
 	{
 		enterMlm();
 		mineThenStop();
 
-		verify(wakeUpSound).play(100);
+		verify(notifier).notify(eq(Notification.ON), anyString());
 	}
 
 	@Test
-	public void theSoundStaysQuietWhileMining()
+	public void staysQuietWhileMining()
 	{
 		enterMlm();
 		animating(MINING_ANIMATION);
 		tick(20);
 
-		verify(wakeUpSound, never()).play(anyInt());
+		verify(notifier, never()).notify(any(Notification.class), anyString());
 	}
 
 	@Test
-	public void theSoundStaysQuietThroughTheGapsBetweenSwings()
+	public void staysQuietThroughTheGapsBetweenSwings()
 	{
 		enterMlm();
 
-		// The animation clearing between swings is not a stop, however many cycles it goes on for.
 		mineForSwings(30, IDLE_DELAY_TICKS - 1);
 
-		verify(wakeUpSound, never()).play(anyInt());
+		verify(notifier, never()).notify(any(Notification.class), anyString());
 
-		// A real stop still lands.
 		tick(IDLE_DELAY_TICKS);
-		verify(wakeUpSound).play(anyInt());
+		verify(notifier).notify(any(Notification.class), anyString());
 	}
 
 	@Test
-	public void theSoundPlaysOncePerStop()
+	public void notifiesOncePerStop()
 	{
 		enterMlm();
 		mineThenStop();
 		tick(20);
 
-		verify(wakeUpSound, times(1)).play(anyInt());
+		verify(notifier, times(1)).notify(any(Notification.class), anyString());
 
-		// Picking the next vein back up arms it again.
 		mineThenStop();
-		verify(wakeUpSound, times(2)).play(anyInt());
+		verify(notifier, times(2)).notify(any(Notification.class), anyString());
 	}
 
 	@Test
-	public void theSoundRespectsTheToggle()
+	public void fillingTheSackWhileMiningNotifies()
 	{
-		when(config.playWakeUpSound()).thenReturn(false);
 		enterMlm();
-		mineThenStop();
+		deposited(100);
+		sackVarbitChanged();
+		animating(MINING_ANIMATION);
 
-		verify(wakeUpSound, never()).play(anyInt());
+		carrying(8);
+		inventoryChanged();
+
+		verify(notifier).notify(eq(Notification.ON), contains("sack is full"));
 	}
 
 	@Test
-	public void theSoundUsesTheConfiguredVolume()
+	public void miningPastAFullLoadBlockNotifiesAtTheBlockCount()
 	{
-		when(config.wakeUpSoundVolume()).thenReturn(40);
+		when(config.blockOnFullLoad()).thenReturn(true);
+		otherItems = 2;
+		carrying(0);
+		enterMlm();
+		deposited(105);
+		sackVarbitChanged();
+		animating(MINING_ANIMATION);
+		tick(1);
+		verify(notifier, never()).notify(any(Notification.class), contains("sack is full"));
+
+		carrying(3);
+		inventoryChanged();
+
+		verify(notifier).notify(eq(Notification.ON), contains("sack is full"));
+	}
+
+	@Test
+	public void startingToMineIntoAFullSackNotifiesOnceUntilMiningStops()
+	{
+		enterMlm();
+		fillSack();
+		animating(MINING_ANIMATION);
+		tick(5);
+		verify(notifier, times(1)).notify(any(Notification.class), contains("sack is full"));
+
+		animating(IDLE_ANIMATION);
+		tick(IDLE_DELAY_TICKS);
+		animating(MINING_ANIMATION);
+		tick(1);
+
+		verify(notifier, times(2)).notify(any(Notification.class), contains("sack is full"));
+	}
+
+	@Test
+	public void eachPayDirtMinedPastTheBlockCountNotifiesAgain()
+	{
+		enterMlm();
+		deposited(100);
+		sackVarbitChanged();
+		animating(MINING_ANIMATION);
+
+		carrying(8);
+		inventoryChanged();
+		tick(2);
+		carrying(9);
+		inventoryChanged();
+		carrying(10);
+		inventoryChanged();
+
+		verify(notifier, times(3)).notify(any(Notification.class), contains("sack is full"));
+	}
+
+	@Test
+	public void miningPastTheBlockCountIntoAFullInventoryNotifies()
+	{
+		otherItems = 1;
+		carrying(0);
+		enterMlm();
+		deposited(82);
+		sackVarbitChanged();
+		animating(MINING_ANIMATION);
+
+		carrying(27);
+		inventoryChanged();
+
+		verify(notifier).notify(any(Notification.class), contains("sack is full"));
+	}
+
+	@Test
+	public void aFullSackWhileNotMiningDoesNotNotify()
+	{
+		enterMlm();
+		fillSack();
+
+		verify(notifier, never()).notify(any(Notification.class), contains("sack is full"));
+	}
+
+	@Test
+	public void aFullInventoryDoesNotNotifyTheSackIsFull()
+	{
+		otherItems = 1;
+		carrying(0);
+		enterMlm();
+		deposited(81);
+		sackVarbitChanged();
+		animating(MINING_ANIMATION);
+
+		carrying(27);
+		inventoryChanged();
+
+		verify(notifier, never()).notify(any(Notification.class), contains("sack is full"));
+	}
+
+	@Test
+	public void theConfiguredNotificationIsPassedToTheNotifier()
+	{
+		when(config.miningStoppedNotification()).thenReturn(Notification.OFF);
 		enterMlm();
 		mineThenStop();
 
-		verify(wakeUpSound).play(40);
+		verify(notifier).notify(eq(Notification.OFF), anyString());
 	}
 
 	@Test
@@ -1394,7 +1446,7 @@ public class MlmQolPluginTest
 		gameState(GameState.LOADING);
 		mineThenStop();
 
-		verify(wakeUpSound, never()).play(anyInt());
+		verify(notifier, never()).notify(any(Notification.class), anyString());
 	}
 
 	@Test
@@ -1404,12 +1456,11 @@ public class MlmQolPluginTest
 		animating(MINING_ANIMATION);
 		tick(3);
 
-		// Teleporting out stops the animation, but that is not a stop worth waking up for.
 		animating(IDLE_ANIMATION);
 		leaveMlm();
 		tick(20);
 
-		verify(wakeUpSound, never()).play(anyInt());
+		verify(notifier, never()).notify(any(Notification.class), anyString());
 	}
 
 	@Test
@@ -1423,7 +1474,7 @@ public class MlmQolPluginTest
 		animating(IDLE_ANIMATION);
 		tick(20);
 
-		verify(wakeUpSound, never()).play(anyInt());
+		verify(notifier, never()).notify(any(Notification.class), anyString());
 	}
 
 	@Test
@@ -1433,12 +1484,11 @@ public class MlmQolPluginTest
 		animating(MINING_ANIMATION);
 		tick(3);
 
-		// Off to the hopper — the player knows they stopped mining.
 		click("Deposit", MenuAction.GAME_OBJECT_FIRST_OPTION);
 		animating(IDLE_ANIMATION);
 		tick(20);
 
-		verify(wakeUpSound, never()).play(anyInt());
+		verify(notifier, never()).notify(any(Notification.class), anyString());
 	}
 
 	@Test
@@ -1448,14 +1498,13 @@ public class MlmQolPluginTest
 		animating(MINING_ANIMATION);
 		tick(3);
 
-		// The abandoned swing is still being reported after the click has been handled.
 		click("Walk here", MenuAction.WALK);
 		animating(MINING_ANIMATION);
 		tick(1);
 		animating(IDLE_ANIMATION);
 		tick(20);
 
-		verify(wakeUpSound, never()).play(anyInt());
+		verify(notifier, never()).notify(any(Notification.class), anyString());
 	}
 
 	@Test
@@ -1465,15 +1514,13 @@ public class MlmQolPluginTest
 		animating(MINING_ANIMATION);
 		tick(3);
 
-		// Clicking the next vein skips the alert for the vein being left behind.
 		click("Mine", MenuAction.GAME_OBJECT_FIRST_OPTION);
 		animating(IDLE_ANIMATION);
 		tick(5);
-		verify(wakeUpSound, never()).play(anyInt());
+		verify(notifier, never()).notify(any(Notification.class), anyString());
 
-		// Mining it, then running it dry, is a stop the player did not ask for.
 		mineThenStop();
-		verify(wakeUpSound).play(anyInt());
+		verify(notifier).notify(any(Notification.class), anyString());
 	}
 
 	@Test
@@ -1483,7 +1530,6 @@ public class MlmQolPluginTest
 		animating(MINING_ANIMATION);
 		tick(3);
 
-		// Eating, dropping, switching tabs: none of it stops you mining, so none of it suppresses.
 		click("Eat", MenuAction.CC_OP);
 		click("Toggle Run", MenuAction.CC_OP_LOW_PRIORITY);
 		click("Examine", MenuAction.EXAMINE_OBJECT);
@@ -1492,6 +1538,6 @@ public class MlmQolPluginTest
 		animating(IDLE_ANIMATION);
 		tick(IDLE_DELAY_TICKS);
 
-		verify(wakeUpSound).play(anyInt());
+		verify(notifier).notify(any(Notification.class), anyString());
 	}
 }
